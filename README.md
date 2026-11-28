@@ -48,8 +48,7 @@ the worker dies partway through. As the backlog grows or shrinks, it adds or rem
 **Who it's for**
 
 Engineers who want to see how the infrastructure *around* LLM serving is designed, and anyone
-reviewing the trade-offs. Each major decision is recorded as an ADR under `docs/adr/`. The ADRs
-are not written yet and will be added in Phase 1.
+reviewing the trade-offs. Each major decision is recorded as an ADR under `docs/adr/`.
 
 ### Key capabilities (target)
 
@@ -57,7 +56,7 @@ are not written yet and will be added in Phase 1.
 |---|---|
 | Ingress | Validation, request IDs, rate limiting, admission control, streaming responses |
 | Queueing | Durable Redis Streams queue, priorities, acknowledgements, retries, idempotency |
-| Scheduling | Capacity-aware worker selection, stuck-work reclaim, overload protection |
+| Scheduling | Pull-based dispatch with structural backpressure, stuck-work reclaim, retries, dead-lettering |
 | Reliability | Backoff with jitter, circuit breakers, timeouts, load shedding, graceful degradation |
 | Scaling | Queue-depth autoscaling, cooldowns, scale-to-zero, cold-start handling |
 | Observability | Metrics, dashboards, traces and structured logs, with simulated metrics labelled as such |
@@ -81,6 +80,9 @@ This project builds the control plane that handles those constraints.
 
 ## Target architecture
 
+Workers **pull** from Redis Streams. The scheduler is a **control plane** and is not in the
+dispatch path ([ADR-0002](docs/adr/0002-pull-based-dispatch.md)).
+
 ```mermaid
 flowchart LR
     Client([Client])
@@ -94,12 +96,12 @@ flowchart LR
 
     subgraph RD[Redis]
         direction TB
-        STREAM[("Request stream per priority<br/>consumer group")]
-        STATE[("Request state and<br/>idempotency keys")]
+        STREAM[("Priority streams<br/>consumer group")]
+        STATE[("Request state, tokens,<br/>idempotency keys")]
         REG[("Worker registry<br/>and heartbeats")]
     end
 
-    SCH["Scheduler<br/>capacity-aware dispatch,<br/>retries, reclaim of stuck work"]
+    SCH["Scheduler - control plane<br/>reclaim stuck work, retries with backoff,<br/>dead-letter, queue metrics"]
 
     subgraph POOL[Worker pool]
         direction TB
@@ -114,14 +116,16 @@ flowchart LR
     Client -->|"POST /v1/completions"| MW
     ADM -->|"enqueue"| STREAM
     ADM <-->|"idempotency and state"| STATE
-    STREAM -->|"consume"| SCH
-    SCH <-->|"capacity and health"| REG
-    SCH -->|"dispatch"| W1
-    SCH -->|"dispatch"| W2
-    SCH -->|"dispatch"| W3
+    ADM -. "reads queue depth and age" .-> STREAM
+
+    W1 & W2 & W3 -->|"pull when a slot is free"| STREAM
     W1 & W2 & W3 -->|"heartbeat"| REG
-    W1 & W2 & W3 -->|"tokens, result, ack"| STATE
+    W1 & W2 & W3 -->|"fenced state, tokens, ack"| STATE
     STATE -.->|"result and token stream"| Client
+
+    SCH -->|"XAUTOCLAIM, requeue, DLQ"| STREAM
+    SCH <-->|"fenced transitions"| STATE
+    SCH <-->|"worker liveness"| REG
 
     STREAM -. "queue depth" .-> AS
     AS -. "scale up and down" .-> POOL
@@ -136,9 +140,9 @@ flowchart LR
 | Component | Responsibility |
 |---|---|
 | **API Gateway** | Validation, request IDs, auth-ready middleware, rate limiting, admission control, streaming responses |
-| **Request Scheduler** | Picks a worker based on tracked capacity, prioritises requests, handles worker failure, avoids overloading workers |
+| **Scheduler (control plane)** | Reclaims work from dead workers, schedules retries with backoff, dead-letters exhausted requests, publishes queue metrics. Safe to run as several replicas |
 | **Redis** | Reliable queue (Streams and consumer groups), request state machine, idempotency, retry bookkeeping, worker registry |
-| **Workers** | Pluggable `Worker` interface. `SimulatedWorker` is the default (CPU, models latency and token generation). `VLLMWorker` is optional. Both support health checks, cancellation, graceful shutdown and failure injection |
+| **Workers** | Pull work only when a concurrency slot is free, so backpressure is structural. Pluggable backend: `SimulatedBackend` (default) or `VLLMBackend` (optional). Health checks, cancellation, graceful shutdown, failure injection |
 | **Reliability layer** | Retries with exponential backoff and jitter, circuit breakers, timeouts, idempotency keys, backpressure, load shedding, graceful degradation |
 | **Autoscaler** | Pluggable. First a local controller driven by queue depth. Later Kubernetes replicas via KEDA, with scale-to-zero, cooldowns and cold-start handling |
 | **Observability** | Prometheus metrics, Grafana dashboards, OpenTelemetry traces, structured logs |
@@ -151,31 +155,30 @@ sequenceDiagram
     participant C as Client
     participant G as Gateway
     participant R as Redis
-    participant S as Scheduler
     participant W as Worker
+    participant S as Scheduler
 
     C->>G: POST /v1/completions (Idempotency-Key)
     G->>G: validate, assign request ID, rate limit
-    alt queue full or system overloaded
-        G-->>C: 429 / 503 with Retry-After (load shed)
+    alt queue too deep or too old
+        G-->>C: 503 with Retry-After (load shed)
     else admitted
-        G->>R: record state=QUEUED, XADD to stream
+        G->>R: state=QUEUED, XADD to priority stream
         G-->>C: 202 Accepted + request ID
     end
 
-    S->>R: XREADGROUP (claim request)
-    S->>S: choose worker with free capacity
-    S->>W: dispatch(request)
-    W->>R: state=RUNNING, stream tokens
+    W->>R: XREADGROUP (only when a slot is free)
+    W->>R: fenced QUEUED to RUNNING (attempt n)
+    W->>R: stream tokens
     alt worker finishes
-        W->>R: state=SUCCEEDED, result
-        S->>R: XACK
-    else worker crashes or times out
-        Note over S,R: entry stays in the pending list,<br/>reclaimed after the visibility timeout
-        S->>R: retry with backoff, or state=FAILED after max attempts
+        W->>R: fenced commit SUCCEEDED, then XACK
+    else worker crashes or hangs
+        Note over R: entry stays in the pending list
+        S->>R: XAUTOCLAIM after visibility timeout
+        S->>R: fenced RETRY_WAIT, requeue with attempt n+1, or FAILED and DLQ
     end
 
-    C->>G: GET /v1/requests/{id} or stream
+    C->>G: GET /v1/requests/{id} or SSE events
     G->>R: read state and tokens
     G-->>C: result
 ```
@@ -187,6 +190,17 @@ worker finishes, so a crash can cause re-delivery. Duplicate executions are made
 idempotency keys and state-machine checks, which gives **effectively-once outcomes**, not
 exactly-once execution. Inference is not transactional, so this project does not claim
 exactly-once processing.
+
+## Design documents
+
+- [Requirements](docs/design/requirements.md)
+- [API contract](docs/design/api.md)
+- [Request state machine](docs/design/state-machine.md)
+- [Worker interface](docs/design/worker-interface.md)
+- [Failure scenarios](docs/design/failure-scenarios.md)
+- ADRs: [0001 Redis Streams](docs/adr/0001-redis-streams-for-request-queue.md),
+  [0002 pull-based dispatch](docs/adr/0002-pull-based-dispatch.md),
+  [0003 fenced state transitions](docs/adr/0003-fenced-state-transitions.md)
 
 ## Design principles
 
@@ -202,8 +216,8 @@ exactly-once processing.
 
 | Phase | Scope | Status |
 |---|---|---|
-| 0 | Repo, tooling, CI scaffolding | In progress |
-| 1 | Requirements, API contracts, worker interface, ADRs | Planned |
+| 0 | Repo, tooling, CI scaffolding | Done |
+| 1 | Requirements, API contracts, worker interface, ADRs | Done |
 | 2 | FastAPI gateway | Planned |
 | 3 | Worker abstraction and simulated workers | Planned |
 | 4 | Redis Streams queue, scheduler, retries, idempotency, backpressure | Planned |
