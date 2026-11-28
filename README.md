@@ -8,11 +8,6 @@ The focus is **distributed-systems engineering around inference**, not model ser
 Inference is **simulated by default**, so the whole platform runs on a laptop with no GPU and no
 cloud spend. A real [vLLM](https://github.com/vllm-project/vllm) backend is an optional adapter.
 
-> **Status: Phase 0 (scaffolding). The architecture below is the design target, not the current
-> implementation.** See [Roadmap](#roadmap) for what exists. Every claim in this README will be
-> backed by tests or reproducible benchmarks, and no performance numbers are published until they
-> are measured.
-
 ## Overview
 
 This project is a **control plane for LLM inference**. It is the layer between clients and a pool
