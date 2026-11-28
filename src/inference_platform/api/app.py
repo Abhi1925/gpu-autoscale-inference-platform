@@ -1,0 +1,182 @@
+"""The FastAPI application: routes, wiring and lifecycle. Contract: docs/design/api.md."""
+
+import asyncio
+import contextlib
+import hashlib
+import json
+from collections.abc import AsyncIterator
+from typing import Annotated
+
+from fastapi import FastAPI, Header, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from inference_platform.api.errors import ApiError, install_error_handlers
+from inference_platform.api.middleware import RequestIdMiddleware
+from inference_platform.config import Settings
+from inference_platform.fake_worker import FakeWorker
+from inference_platform.models import (
+    CompletionRequest,
+    RequestView,
+    SubmitResponse,
+)
+from inference_platform.store import (
+    CancelOutcome,
+    IdempotencyConflict,
+    InMemoryRequestStore,
+    QueueFull,
+    RequestStore,
+)
+
+MAX_IDEMPOTENCY_KEY_LENGTH = 255
+
+
+def _payload_hash(body: CompletionRequest) -> str:
+    # Hash the parsed model, not the raw bytes, so key order and defaults don't change identity.
+    canonical = json.dumps(body.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _sse(event_id: int, event: str, data: object) -> str:
+    return f"id: {event_id}\nevent: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+def create_app(
+    *,
+    store: RequestStore | None = None,
+    settings: Settings | None = None,
+    start_fake_worker: bool = False,
+    fake_token_delay: float = 0.005,
+) -> FastAPI:
+    settings = settings or Settings()
+    store = store or InMemoryRequestStore()
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        task: asyncio.Task[None] | None = None
+        if start_fake_worker:
+            assert isinstance(store, InMemoryRequestStore)
+            task = asyncio.create_task(FakeWorker(store, fake_token_delay).run())
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    app = FastAPI(title="Distributed LLM Inference Platform", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(RequestIdMiddleware)
+    install_error_handlers(app)
+
+    @app.post("/v1/completions", status_code=202, response_model=SubmitResponse)
+    async def submit(
+        body: CompletionRequest,
+        response: Response,
+        idempotency_key: Annotated[str | None, Header()] = None,
+    ) -> SubmitResponse:
+        if body.model not in settings.allowed_models:
+            raise ApiError(
+                422,
+                "invalid_request",
+                f"model: unknown model; allowed: {', '.join(settings.allowed_models)}",
+            )
+        if idempotency_key is not None and not (
+            0 < len(idempotency_key) <= MAX_IDEMPOTENCY_KEY_LENGTH
+        ):
+            raise ApiError(422, "invalid_request", "Idempotency-Key: must be 1-255 characters")
+
+        try:
+            record, created = await store.create(
+                body, idempotency_key, _payload_hash(body), settings.max_queue_depth
+            )
+        except IdempotencyConflict:
+            raise ApiError(
+                409,
+                "idempotency_conflict",
+                "Idempotency-Key was already used with a different request body",
+            ) from None
+        except QueueFull:
+            raise ApiError(
+                503,
+                "overloaded",
+                "queue is full, retry later",
+                headers={"Retry-After": str(settings.retry_after_seconds)},
+            ) from None
+
+        if not created:
+            response.status_code = 200
+        return SubmitResponse(
+            id=record.id,
+            state=record.state,
+            attempt=record.attempt,
+            created_at=record.created_at,
+        )
+
+    @app.get("/v1/requests/{request_id}", response_model=RequestView)
+    async def read(request_id: str) -> RequestView:
+        record = await store.get(request_id)
+        if record is None:
+            raise ApiError(404, "not_found", "request not found")
+        return RequestView.from_record(record)
+
+    @app.delete("/v1/requests/{request_id}", status_code=202, response_model=RequestView)
+    async def cancel(request_id: str) -> RequestView:
+        outcome = await store.cancel(request_id)
+        if outcome is CancelOutcome.NOT_FOUND:
+            raise ApiError(404, "not_found", "request not found")
+        if outcome is CancelOutcome.ALREADY_TERMINAL:
+            raise ApiError(409, "already_finished", "request already finished")
+        record = await store.get(request_id)
+        assert record is not None
+        return RequestView.from_record(record)
+
+    @app.get("/v1/requests/{request_id}/events")
+    async def events(
+        request_id: str,
+        last_event_id: Annotated[str | None, Header()] = None,
+    ) -> StreamingResponse:
+        if await store.get(request_id) is None:
+            raise ApiError(404, "not_found", "request not found")
+        try:
+            after = max(0, int(last_event_id)) if last_event_id else 0
+        except ValueError:
+            after = 0
+
+        async def stream() -> AsyncIterator[str]:
+            cursor = after
+            while True:
+                batch = await store.events_after(request_id, cursor, settings.sse_keepalive_seconds)
+                if not batch:
+                    yield ": keepalive\n\n"  # keeps proxies from closing an idle connection
+                    continue
+                for ev in batch:
+                    cursor = ev.id
+                    if ev.type == "done":
+                        record = await store.get(request_id)
+                        assert record is not None
+                        view = RequestView.from_record(record)
+                        yield _sse(ev.id, "done", view.model_dump(mode="json"))
+                        return
+                    yield _sse(ev.id, ev.type, ev.data)
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/readyz", response_model=None)
+    async def readyz() -> JSONResponse:
+        if not await store.ping():
+            return JSONResponse({"status": "unavailable", "reason": "store"}, status_code=503)
+        if await store.queue_depth() >= settings.max_queue_depth:
+            return JSONResponse({"status": "shedding", "reason": "queue_full"}, status_code=503)
+        return JSONResponse({"status": "ready"})
+
+    app.state.store = store
+    app.state.settings = settings
+    return app
