@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 from collections.abc import AsyncIterator
@@ -12,13 +13,14 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from inference_platform.api.errors import ApiError, install_error_handlers
 from inference_platform.api.middleware import RequestIdMiddleware
+from inference_platform.backends import SimulatedBackend, SimulatedConfig
 from inference_platform.config import Settings
-from inference_platform.fake_worker import FakeWorker
 from inference_platform.models import (
     CompletionRequest,
     RequestView,
     SubmitResponse,
 )
+from inference_platform.registry import InMemoryWorkerRegistry
 from inference_platform.store import (
     CancelOutcome,
     IdempotencyConflict,
@@ -26,6 +28,7 @@ from inference_platform.store import (
     QueueFull,
     RequestStore,
 )
+from inference_platform.worker import Worker
 
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
 
@@ -44,25 +47,32 @@ def create_app(
     *,
     store: RequestStore | None = None,
     settings: Settings | None = None,
-    start_fake_worker: bool = False,
-    fake_token_delay: float = 0.005,
+    worker_count: int = 0,
+    backend_config: SimulatedConfig | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     store = store or InMemoryRequestStore()
 
+    registry = InMemoryWorkerRegistry()
+
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        task: asyncio.Task[None] | None = None
-        if start_fake_worker:
-            assert isinstance(store, InMemoryRequestStore)
-            task = asyncio.create_task(FakeWorker(store, fake_token_delay).run())
+        # In-process workers for development and tests. In deployment, workers are separate
+        # processes (Phase 4 onward) and this stays at zero.
+        workers = [
+            Worker(
+                store,
+                SimulatedBackend(dataclasses.replace(backend_config or SimulatedConfig())),
+                registry,
+            )
+            for _ in range(worker_count)
+        ]
         try:
+            for w in workers:
+                await w.start()
             yield
         finally:
-            if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+            await asyncio.gather(*(w.stop(grace=1.0) for w in workers))
 
     app = FastAPI(title="Distributed LLM Inference Platform", version="0.1.0", lifespan=lifespan)
     app.add_middleware(RequestIdMiddleware)
@@ -178,5 +188,6 @@ def create_app(
         return JSONResponse({"status": "ready"})
 
     app.state.store = store
+    app.state.registry = registry
     app.state.settings = settings
     return app

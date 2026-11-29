@@ -234,7 +234,7 @@ Every number published here comes from this project's own runs.
 | 0 | Repo, tooling, CI scaffolding | Done |
 | 1 | Requirements, API contracts, worker interface, ADRs | Done |
 | 2 | FastAPI gateway | Done |
-| 3 | Worker abstraction and simulated workers | Planned |
+| 3 | Worker abstraction and simulated workers | Done |
 | 4 | Redis Streams queue, scheduler, retries, idempotency, backpressure | Planned |
 | 5 | Fault tolerance: crashes, circuit breakers, timeouts, graceful shutdown | Planned |
 | 6 | Local autoscaling controller, scale-to-zero, cold-start study, **simulated GPU-node autoscaler** | Planned |

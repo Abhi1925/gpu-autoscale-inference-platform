@@ -11,3 +11,5 @@ class Settings(BaseSettings):
     max_queue_depth: int = 1000
     retry_after_seconds: int = 5
     sse_keepalive_seconds: float = 15.0
+    # Dev entrypoint only: how many in-process simulated workers `main.py` starts.
+    dev_workers: int = 2

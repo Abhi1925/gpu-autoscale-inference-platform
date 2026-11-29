@@ -83,6 +83,14 @@ class RequestStore(Protocol):
         """Events with id > `after`. Waits up to `wait_seconds` if there are none yet."""
         ...
 
+    async def claim_next(self, worker_id: str) -> str:
+        """Block until a request is available and return its id. Does not change its state.
+
+        The caller then makes the fenced QUEUED -> RUNNING transition. In Redis this is
+        XREADGROUP, and the entry stays pending until the worker acknowledges it.
+        """
+        ...
+
     async def queue_depth(self) -> int: ...
 
     async def ping(self) -> bool: ...
@@ -196,8 +204,8 @@ class InMemoryRequestStore:
     async def ping(self) -> bool:
         return True
 
-    # In-memory only: stands in for XREADGROUP until workers pull from Redis (Phase 4).
-    async def claim_next(self) -> str:
+    async def claim_next(self, worker_id: str) -> str:
+        # Stands in for XREADGROUP until Phase 4. Waiters are served first-come first-served.
         return await self._queue.get()
 
     def _depth(self) -> int:

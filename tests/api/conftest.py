@@ -4,13 +4,16 @@ import httpx
 import pytest
 
 from inference_platform.api.app import create_app
+from inference_platform.backends import SimulatedConfig
 from inference_platform.config import Settings
 
 
 @pytest.fixture
 async def client() -> AsyncIterator[httpx.AsyncClient]:
-    """Gateway with the temporary fake worker running. No sockets, no real server."""
-    app = create_app(settings=Settings(), start_fake_worker=True, fake_token_delay=0.001)
+    """Gateway with one fast simulated worker running. No sockets, no real server."""
+    app = create_app(
+        settings=Settings(), worker_count=1, backend_config=SimulatedConfig(time_scale=0.01)
+    )
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
