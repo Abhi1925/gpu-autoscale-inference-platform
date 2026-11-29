@@ -6,6 +6,8 @@ implementation (Phase 4) must pass the same contract tests.
 
 import asyncio
 import contextlib
+from collections import deque
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
@@ -16,11 +18,25 @@ from inference_platform.models import (
     TERMINAL_STATES,
     CompletionRequest,
     Event,
+    Priority,
     RequestRecord,
     Result,
     State,
     utcnow,
 )
+from inference_platform.priority import PriorityPicker
+
+
+@dataclass(frozen=True)
+class Claim:
+    """A request handed to a worker. `token` identifies the queue entry so it can be acked."""
+
+    request_id: str
+    token: str = ""
+
+
+class StoreUnavailable(Exception):
+    """The backing store cannot be reached. The gateway turns this into a 503."""
 
 
 class IdempotencyConflict(Exception):
@@ -83,17 +99,27 @@ class RequestStore(Protocol):
         """Events with id > `after`. Waits up to `wait_seconds` if there are none yet."""
         ...
 
-    async def claim_next(self, worker_id: str) -> str:
-        """Block until a request is available and return its id. Does not change its state.
+    async def claim_next(self, worker_id: str) -> Claim:
+        """Block until a request is available and hand it to this worker. Does not change the
+        request's state: the caller makes the fenced QUEUED -> RUNNING transition itself.
 
-        The caller then makes the fenced QUEUED -> RUNNING transition. In Redis this is
-        XREADGROUP, and the entry stays pending until the worker acknowledges it.
+        Delivery is at-least-once. In Redis this is XREADGROUP, and the entry stays pending,
+        owned by `worker_id`, until `ack` is called. A worker that dies leaves it pending, and
+        the reclaimer (Phase 4b) hands it to someone else.
         """
+        ...
+
+    async def ack(self, claim: Claim) -> None:
+        """Mark the queue entry as handled. Call only once this attempt is finished with the
+        request, whatever the outcome, including 'dropped because the fence rejected me'.
+        Safe to call twice."""
         ...
 
     async def queue_depth(self) -> int: ...
 
     async def ping(self) -> bool: ...
+
+    async def aclose(self) -> None: ...
 
 
 class InMemoryRequestStore:
@@ -104,7 +130,8 @@ class InMemoryRequestStore:
         self._records: dict[str, RequestRecord] = {}
         self._events: dict[str, list[Event]] = {}
         self._idempotency: dict[str, tuple[str, str]] = {}  # key -> (payload_hash, request_id)
-        self._queue: asyncio.Queue[str] = asyncio.Queue()
+        self._lanes: dict[Priority, deque[str]] = {p: deque() for p in Priority}
+        self._picker = PriorityPicker()
         self._cond = asyncio.Condition()
 
     async def create(
@@ -135,7 +162,7 @@ class InMemoryRequestStore:
             if idempotency_key is not None:
                 self._idempotency[idempotency_key] = (payload_hash, record.id)
             self._emit(record, "state")
-            self._queue.put_nowait(record.id)
+            self._lanes[request.priority].append(record.id)
             self._cond.notify_all()
             return record.model_copy(), True
 
@@ -204,9 +231,19 @@ class InMemoryRequestStore:
     async def ping(self) -> bool:
         return True
 
-    async def claim_next(self, worker_id: str) -> str:
-        # Stands in for XREADGROUP until Phase 4. Waiters are served first-come first-served.
-        return await self._queue.get()
+    async def aclose(self) -> None:
+        return None
+
+    async def claim_next(self, worker_id: str) -> Claim:
+        async with self._cond:
+            while True:
+                for priority in self._picker.next_order():
+                    if self._lanes[priority]:
+                        return Claim(self._lanes[priority].popleft())
+                await self._cond.wait()
+
+    async def ack(self, claim: Claim) -> None:
+        return None  # nothing to acknowledge: popping the entry was the claim
 
     def _depth(self) -> int:
         return sum(1 for r in self._records.values() if r.state is State.QUEUED)
@@ -228,7 +265,7 @@ class InMemoryRequestStore:
                 self._emit(record, "reset", {"attempt": record.attempt})
         elif previous is State.RETRY_WAIT and new_state is State.QUEUED:
             record.attempt += 1
-            self._queue.put_nowait(record.id)
+            self._lanes[record.request.priority].append(record.id)
         if new_state in TERMINAL_STATES:
             record.finished_at = now
             record.result = result

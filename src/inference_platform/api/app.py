@@ -15,8 +15,10 @@ from inference_platform.api.errors import ApiError, install_error_handlers
 from inference_platform.api.middleware import RequestIdMiddleware
 from inference_platform.backends import SimulatedBackend, SimulatedConfig
 from inference_platform.config import Settings
+from inference_platform.factory import build_store_and_registry
 from inference_platform.models import (
     CompletionRequest,
+    RequestRecord,
     RequestView,
     SubmitResponse,
 )
@@ -24,9 +26,9 @@ from inference_platform.registry import InMemoryWorkerRegistry
 from inference_platform.store import (
     CancelOutcome,
     IdempotencyConflict,
-    InMemoryRequestStore,
     QueueFull,
     RequestStore,
+    StoreUnavailable,
 )
 from inference_platform.worker import Worker
 
@@ -51,9 +53,10 @@ def create_app(
     backend_config: SimulatedConfig | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
-    store = store or InMemoryRequestStore()
-
-    registry = InMemoryWorkerRegistry()
+    if store is None:
+        store, registry = build_store_and_registry(settings)
+    else:
+        registry = InMemoryWorkerRegistry()
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -73,10 +76,22 @@ def create_app(
             yield
         finally:
             await asyncio.gather(*(w.stop(grace=1.0) for w in workers))
+            await store.aclose()
 
     app = FastAPI(title="Distributed LLM Inference Platform", version="0.1.0", lifespan=lifespan)
     app.add_middleware(RequestIdMiddleware)
     install_error_handlers(app)
+
+    async def _get_or_503(request_id: str) -> RequestRecord | None:
+        try:
+            return await store.get(request_id)
+        except StoreUnavailable:
+            raise ApiError(
+                503,
+                "unavailable",
+                "storage is unavailable, retry later",
+                headers={"Retry-After": str(settings.retry_after_seconds)},
+            ) from None
 
     @app.post("/v1/completions", status_code=202, response_model=SubmitResponse)
     async def submit(
@@ -105,6 +120,14 @@ def create_app(
                 "idempotency_conflict",
                 "Idempotency-Key was already used with a different request body",
             ) from None
+        except StoreUnavailable:
+            # A 202 must mean "durably stored", so with no store we refuse instead of guessing.
+            raise ApiError(
+                503,
+                "unavailable",
+                "storage is unavailable, retry later",
+                headers={"Retry-After": str(settings.retry_after_seconds)},
+            ) from None
         except QueueFull:
             raise ApiError(
                 503,
@@ -124,7 +147,7 @@ def create_app(
 
     @app.get("/v1/requests/{request_id}", response_model=RequestView)
     async def read(request_id: str) -> RequestView:
-        record = await store.get(request_id)
+        record = await _get_or_503(request_id)
         if record is None:
             raise ApiError(404, "not_found", "request not found")
         return RequestView.from_record(record)

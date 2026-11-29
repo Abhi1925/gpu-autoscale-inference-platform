@@ -235,7 +235,7 @@ Every number published here comes from this project's own runs.
 | 1 | Requirements, API contracts, worker interface, ADRs | Done |
 | 2 | FastAPI gateway | Done |
 | 3 | Worker abstraction and simulated workers | Done |
-| 4 | Redis Streams queue, scheduler, retries, idempotency, backpressure | Planned |
+| 4 | Redis Streams queue, scheduler, retries, idempotency, backpressure | 4a done (store, queue, priorities), 4b planned (retries, reclaimer, DLQ) |
 | 5 | Fault tolerance: crashes, circuit breakers, timeouts, graceful shutdown | Planned |
 | 6 | Local autoscaling controller, scale-to-zero, cold-start study, **simulated GPU-node autoscaler** | Planned |
 | 7 | Docker and Docker Compose, lifecycle scripts | Planned |

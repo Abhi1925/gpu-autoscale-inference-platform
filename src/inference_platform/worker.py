@@ -20,7 +20,7 @@ from ulid import ULID
 from inference_platform.backends.base import BackendError, GenerateRequest, InferenceBackend
 from inference_platform.models import Result, State
 from inference_platform.registry import WorkerInfo, WorkerRegistry, WorkerStatus
-from inference_platform.store import RequestStore
+from inference_platform.store import Claim, RequestStore
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +118,7 @@ class Worker:
                 await asyncio.sleep(self.config.unhealthy_poll)
                 continue
             try:
-                request_id = await self.store.claim_next(self.worker_id)
+                claim = await self.store.claim_next(self.worker_id)
             except asyncio.CancelledError:
                 self._slots.release()
                 raise
@@ -129,21 +129,36 @@ class Worker:
                 continue
             # No await between claiming and spawning: a cancel cannot land in the gap and
             # strand a claimed request.
-            task = asyncio.create_task(self._handle(request_id))
+            task = asyncio.create_task(self._handle(claim))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
-    async def _handle(self, request_id: str) -> None:
+    async def _handle(self, claim: Claim) -> None:
+        # Ack only when this attempt is finished with the entry. If the store failed mid-request
+        # we do NOT ack, so the entry stays pending and is redelivered (at-least-once).
+        ack = False
         try:
-            await self._execute(request_id)
+            await self._execute(claim.request_id)
+            ack = True
         except asyncio.CancelledError:
+            # Shutdown past the grace period: _execute already failed the request cleanly.
+            ack = self._draining
             raise
         except Exception:
-            # Typically the store failing mid-request. The request stays RUNNING until the
-            # reclaimer exists (Phase 5), which is a known gap rather than a hidden one.
-            logger.exception("request %s: handler failed", request_id)
+            logger.exception("request %s: handler failed", claim.request_id)
         finally:
-            self._slots.release()
+            try:
+                if ack:
+                    await self._ack(claim)
+            finally:
+                self._slots.release()
+
+    async def _ack(self, claim: Claim) -> None:
+        try:
+            await self.store.ack(claim)
+        except Exception:
+            # Unacked entries are redelivered, and the fenced transitions make that safe.
+            logger.warning("request %s: ack failed", claim.request_id, exc_info=True)
 
     # --- executing -------------------------------------------------------------------------
 

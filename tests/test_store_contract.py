@@ -202,3 +202,35 @@ async def test_retry_emits_reset_so_clients_discard_old_tokens(store, req):
     types = [e.type for e in await store.events_after(rid, 0, 0)]
     assert "reset" in types
     assert (await store.get(rid)).token_count == 0
+
+
+async def test_attempt_alone_fences_a_stale_worker(store, req):
+    """State matches (RUNNING both times) and ONLY the attempt differs. This isolates the fence:
+    a check on state alone would let attempt 1's late result overwrite attempt 2's run."""
+    record, _ = await make(store, req)
+    rid = record.id
+    await store.transition(
+        rid, expected_state=State.QUEUED, expected_attempt=1, new_state=State.RUNNING
+    )
+    await store.transition(
+        rid, expected_state=State.RUNNING, expected_attempt=1, new_state=State.RETRY_WAIT
+    )
+    await store.transition(
+        rid, expected_state=State.RETRY_WAIT, expected_attempt=1, new_state=State.QUEUED
+    )
+    await store.transition(
+        rid, expected_state=State.QUEUED, expected_attempt=2, new_state=State.RUNNING
+    )
+    assert (await store.get(rid)).state is State.RUNNING
+
+    late = await store.transition(
+        rid,
+        expected_state=State.RUNNING,
+        expected_attempt=1,
+        new_state=State.SUCCEEDED,
+        result=Result(text="stale", tokens=1, finish_reason="stop"),
+    )
+    assert late is None
+    assert not await store.append_token(rid, 1, "stale-token")
+    current = await store.get(rid)
+    assert (current.state, current.attempt, current.result) == (State.RUNNING, 2, None)

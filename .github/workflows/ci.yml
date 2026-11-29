@@ -8,6 +8,13 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
     strategy:
       matrix:
         python: ["3.12", "3.13"]
@@ -20,3 +27,6 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy
       - run: uv run pytest
+        env:
+          REDIS_URL: redis://localhost:6379/15
+          REQUIRE_REDIS: "1"

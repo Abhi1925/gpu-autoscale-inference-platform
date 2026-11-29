@@ -236,3 +236,26 @@ async def test_sse_on_cancelled_request_ends_with_done(idle_client):
 
 async def test_sse_unknown_request_is_404(client):
     assert (await client.get("/v1/requests/req_missing/events")).status_code == 404
+
+
+# --- storage outage ----------------------------------------------------------------------------
+
+
+async def test_store_outage_is_503_never_a_false_202():
+    """A 202 means durably stored. With Redis unreachable the gateway must refuse, so a client
+    never holds an id for a request that was not saved."""
+    from inference_platform.api.app import create_app
+    from inference_platform.config import Settings
+    from inference_platform.redis_store import RedisRequestStore
+
+    dead = RedisRequestStore("redis://127.0.0.1:1/0")
+    app = create_app(store=dead, settings=Settings())
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        r = await c.post("/v1/completions", json=BODY)
+        assert r.status_code == 503 and r.json()["error"]["code"] == "unavailable"
+        assert r.headers["retry-after"] == "5"
+        assert (await c.get("/v1/requests/req_x")).status_code == 503
+        assert (await c.get("/readyz")).status_code == 503
+        assert (await c.get("/healthz")).status_code == 200  # process is fine, only storage is down
+    await dead.aclose()

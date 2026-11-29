@@ -1,0 +1,19 @@
+# Local infrastructure for development and tests. Application services are added in Phase 7.
+services:
+  redis:
+    image: redis:7.4-alpine
+    # AOF with fsync every second: a crash can lose up to ~1s of writes (see
+    # docs/design/failure-scenarios.md, "Redis persistence window").
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports:
+      - "127.0.0.1:6379:6379"   # loopback only: never expose an unauthenticated Redis
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+volumes:
+  redis-data:

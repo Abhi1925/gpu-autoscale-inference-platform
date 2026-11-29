@@ -47,11 +47,6 @@ async def state_is(store: InMemoryRequestStore, rid: str, state: State):
     return check
 
 
-@pytest.fixture
-def registry() -> InMemoryWorkerRegistry:
-    return InMemoryWorkerRegistry()
-
-
 async def make_worker(store, backend, registry, **cfg) -> Worker:
     w = Worker(store, backend, registry, WorkerConfig(**cfg))
     await w.start()
