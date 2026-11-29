@@ -1,8 +1,8 @@
-# distributed-llm-inference-platform
+# gpu-autoscale-inference-platform
 
-A production-inspired **distributed LLM inference platform**: it accepts concurrent inference
+A production-inspired **GPU autoscaling inference platform**: it accepts concurrent LLM inference
 requests, queues them reliably, spreads them across workers, survives failures, sheds load under
-pressure, and scales workers with demand.
+pressure, and scales workers with demand, down to zero when idle.
 
 The focus is **distributed-systems engineering around inference**, not model serving itself.
 Inference is **simulated by default**, so the whole platform runs on a laptop with no GPU and no
@@ -191,6 +191,20 @@ idempotency keys and state-machine checks, which gives **effectively-once outcom
 exactly-once execution. Inference is not transactional, so this project does not claim
 exactly-once processing.
 
+## Relationship to prior work
+
+This project is inspired by [adityonugrohoid/gpu-autoscale-inference](https://github.com/adityonugrohoid/gpu-autoscale-inference),
+a scale-to-zero Kubernetes inference stack that pairs KEDA pod autoscaling with the GKE Cluster
+Autoscaler on a real GPU. It is a separate implementation and shares no code with that project.
+
+| | That project | This project |
+|---|---|---|
+| Emphasis | Real GPU node provisioning and measured cold starts on GKE | Delivery semantics, fencing, idempotency, retries and circuit breakers |
+| GPU nodes | Real, on cloud spot instances (costs money) | **Simulated** node autoscaler, clearly labelled. Real GPUs only via the optional vLLM phase |
+| Default environment | Cloud or a local k3d cluster | Docker Compose and a local kind cluster, free |
+
+Every number published here comes from this project's own runs.
+
 ## Design documents
 
 - [Requirements](docs/design/requirements.md)
@@ -200,7 +214,8 @@ exactly-once processing.
 - [Failure scenarios](docs/design/failure-scenarios.md)
 - ADRs: [0001 Redis Streams](docs/adr/0001-redis-streams-for-request-queue.md),
   [0002 pull-based dispatch](docs/adr/0002-pull-based-dispatch.md),
-  [0003 fenced state transitions](docs/adr/0003-fenced-state-transitions.md)
+  [0003 fenced state transitions](docs/adr/0003-fenced-state-transitions.md),
+  [0004 platform layout and simulated node autoscaler](docs/adr/0004-platform-layout-and-node-autoscaler.md)
 
 ## Design principles
 
@@ -222,13 +237,28 @@ exactly-once processing.
 | 3 | Worker abstraction and simulated workers | Planned |
 | 4 | Redis Streams queue, scheduler, retries, idempotency, backpressure | Planned |
 | 5 | Fault tolerance: crashes, circuit breakers, timeouts, graceful shutdown | Planned |
-| 6 | Local autoscaling controller, scale-to-zero, cold starts | Planned |
-| 7 | Docker and Docker Compose | Planned |
-| 8 | Kubernetes (kind), Helm, KEDA | Planned |
+| 6 | Local autoscaling controller, scale-to-zero, cold-start study, **simulated GPU-node autoscaler** | Planned |
+| 7 | Docker and Docker Compose, lifecycle scripts | Planned |
+| 8 | Kubernetes (kind), Helm, KEDA, lifecycle scripts | Planned |
 | 9 | Prometheus, Grafana, OpenTelemetry | Planned |
-| 10 | Load testing (Locust) and performance engineering | Planned |
+| 10 | Load testing (Locust), performance engineering, archived benchmark runs with plots | Planned |
 | 11 | Optional real inference with vLLM | Planned |
 | 12 | Final polish and clean-checkout verification | Planned |
+
+### Planned repository layout
+
+One Python package holds the shared code, and platform concerns live in top-level directories
+([ADR-0004](docs/adr/0004-platform-layout-and-node-autoscaler.md)). Directories appear as the
+phase that needs them lands.
+
+```
+src/inference_platform/   gateway, worker, scheduler and autoscaler entrypoints, shared models and store
+deploy/                   docker compose, kubernetes manifests, helm chart, KEDA ScaledObjects
+monitoring/               prometheus config, grafana dashboards
+loadtest/                 locust scenarios
+scripts/                  deploy, destroy, full-cycle benchmark run, plotting
+docs/                     design docs, ADRs, runs/ (archived benchmark runs with methodology)
+```
 
 ## Technology
 
@@ -248,6 +278,7 @@ make check     # ruff + mypy + pytest
 
 - Nothing is implemented yet beyond project scaffolding.
 - Simulated workers model latency and token generation. They do not measure real GPU behaviour.
+- The GPU-node autoscaler is a simulation of node provisioning delay and scale-down. It is not a cloud autoscaler and never creates real nodes.
 
 ## License
 

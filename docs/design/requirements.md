@@ -16,6 +16,7 @@ Targets below are **design targets to validate with benchmarks**, not measured r
 | F8 | Retry failed attempts with backoff, then dead-letter after a maximum number of attempts. |
 | F9 | Shed load when the system is saturated, with a clear response and `Retry-After`. |
 | F10 | Scale the worker pool from queue depth, including down to zero. |
+| F12 | Model the GPU-node layer in simulation: pending workers trigger node provisioning after a delay, idle nodes are released. |
 | F11 | Expose health, readiness and metrics endpoints. |
 
 ## Non-functional
@@ -37,4 +38,4 @@ Targets below are **design targets to validate with benchmarks**, not measured r
 - Multi-region deployment and Redis Cluster.
 - Real authentication. The gateway has an auth hook, with no identity provider.
 - Billing, quotas per tenant beyond a basic rate limit.
-- Provisioning GPU nodes. Local autoscaling changes worker processes or pods, not hardware.
+- Provisioning real GPU nodes. Local autoscaling changes worker processes or pods, not hardware. Node provisioning is modelled by a clearly labelled simulation (ADR-0004).
