@@ -40,11 +40,16 @@ from inference_platform.models import (
 )
 from inference_platform.priority import ORDER, PriorityPicker
 from inference_platform.registry import WorkerInfo, WorkerStatus
+from inference_platform.retry import RetryDecision
 from inference_platform.store import (
     CancelOutcome,
     Claim,
+    DeadLetter,
+    FailOutcome,
     IdempotencyConflict,
+    Orphan,
     QueueFull,
+    RecoverOutcome,
     StoreUnavailable,
 )
 
@@ -62,50 +67,77 @@ local function now()
   return t[1] .. '.' .. string.format('%06d', tonumber(t[2]))
 end
 
+-- Every script receives the same eight keys, in this order, starting at offset `o`.
+local function ctx_from(keys, o)
+  return {req = keys[o], events = keys[o + 1], counter = keys[o + 2], retry = keys[o + 3],
+          dlq = keys[o + 4],
+          streams = {high = keys[o + 5], normal = keys[o + 6], low = keys[o + 7]}}
+end
+
 local function emit(events, typ, data)
   local n = redis.call('XLEN', events) + 1
   redis.call('XADD', events, n .. '-0', 't', typ, 'd', cjson.encode(data))
 end
 
 -- Apply a transition the caller has already validated. Mirrors InMemoryRequestStore._apply.
-local function apply(req, events, counter, streams, id, new_state, result, err, retention)
-  local cur = redis.call('HMGET', req, 'state', 'attempt', 'priority')
+local function apply(ctx, id, new_state, result, err, retention)
+  local cur = redis.call('HMGET', ctx.req, 'state', 'attempt', 'priority')
   local from_state, attempt, priority = cur[1], tonumber(cur[2]), cur[3]
   local ts = now()
   if new_state == 'RUNNING' then
-    redis.call('HSET', req, 'started_at', ts, 'token_count', 0)
-    redis.call('HDEL', req, 'first_token_at')
-    if attempt > 1 then emit(events, 'reset', {attempt = attempt}) end
+    redis.call('HSET', ctx.req, 'started_at', ts, 'token_count', 0)
+    redis.call('HDEL', ctx.req, 'first_token_at')
+    if attempt > 1 then emit(ctx.events, 'reset', {attempt = attempt}) end
   elseif from_state == 'RETRY_WAIT' and new_state == 'QUEUED' then
     attempt = attempt + 1
-    redis.call('HSET', req, 'attempt', attempt)
-    redis.call('XADD', streams[priority], '*', 'id', id)
+    redis.call('HSET', ctx.req, 'attempt', attempt)
+    redis.call('XADD', ctx.streams[priority], '*', 'id', id, 'attempt', attempt)
   end
-  if from_state == 'QUEUED' then redis.call('DECR', counter) end
-  if new_state == 'QUEUED' then redis.call('INCR', counter) end
-  redis.call('HSET', req, 'state', new_state)
+  if from_state == 'RETRY_WAIT' then redis.call('ZREM', ctx.retry, id) end
+  if from_state == 'QUEUED' then redis.call('DECR', ctx.counter) end
+  if new_state == 'QUEUED' then redis.call('INCR', ctx.counter) end
+  redis.call('HSET', ctx.req, 'state', new_state)
   if TERMINAL[new_state] then
-    redis.call('HSET', req, 'finished_at', ts)
-    if result ~= '' then redis.call('HSET', req, 'result', result) end
-    if err ~= '' then redis.call('HSET', req, 'error', err) end
+    redis.call('HSET', ctx.req, 'finished_at', ts)
+    if result ~= '' then redis.call('HSET', ctx.req, 'result', result) end
+    if err ~= '' then redis.call('HSET', ctx.req, 'error', err) end
   end
-  emit(events, 'state', {state = new_state, attempt = attempt})
+  emit(ctx.events, 'state', {state = new_state, attempt = attempt})
   if TERMINAL[new_state] then
-    emit(events, 'done', {state = new_state})
-    redis.call('EXPIRE', req, retention)
-    redis.call('EXPIRE', events, retention)
+    emit(ctx.events, 'done', {state = new_state})
+    redis.call('EXPIRE', ctx.req, retention)
+    redis.call('EXPIRE', ctx.events, retention)
   end
+end
+
+-- A RUNNING request's attempt failed: schedule a retry, fail it, or dead-letter it.
+-- delay >= 0 means retry after that many seconds. dead_letter == '1' means attempts ran out.
+local function fail(ctx, id, err, delay, dead_letter, retention)
+  if delay >= 0 then
+    redis.call('HSET', ctx.req, 'last_error', err)
+    apply(ctx, id, 'RETRY_WAIT', '', '', retention)
+    redis.call('ZADD', ctx.retry, tonumber(now()) + delay, id)
+    return 'retry_scheduled'
+  end
+  apply(ctx, id, 'FAILED', '', err, retention)
+  if dead_letter == '1' then
+    local attempt = redis.call('HGET', ctx.req, 'attempt')
+    redis.call('XADD', ctx.dlq, 'MAXLEN', '~', 10000, '*',
+      'id', id, 'attempt', attempt, 'error', err)
+    return 'dead_lettered'
+  end
+  return 'failed'
 end
 """
 
-# KEYS: idem, req, events, queued, stream_high, stream_normal, stream_low
+# KEYS: idem, then the eight shared keys.
 # ARGV: has_idem, idem_hash, max_depth, id, payload, priority, retention, prefix
 _CREATE = (
     _COMMON
     + """
 local has_idem, idem_hash, max_depth, id, payload, priority, retention, prefix =
   ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4], ARGV[5], ARGV[6], tonumber(ARGV[7]), ARGV[8]
-local streams = {high = KEYS[5], normal = KEYS[6], low = KEYS[7]}
+local ctx = ctx_from(KEYS, 2)
 
 if has_idem == '1' then
   local v = redis.call('GET', KEYS[1])
@@ -120,27 +152,28 @@ if has_idem == '1' then
   end
 end
 
-local depth = tonumber(redis.call('GET', KEYS[4]) or '0')
+local depth = tonumber(redis.call('GET', ctx.counter) or '0')
 if depth >= max_depth then return {'full'} end
 
-redis.call('HSET', KEYS[2], 'id', id, 'state', 'QUEUED', 'attempt', 1, 'request', payload,
+redis.call('HSET', ctx.req, 'id', id, 'state', 'QUEUED', 'attempt', 1, 'request', payload,
   'priority', priority, 'created_at', now(), 'token_count', 0)
-redis.call('XADD', streams[priority], '*', 'id', id)
-redis.call('INCR', KEYS[4])
-emit(KEYS[3], 'state', {state = 'QUEUED', attempt = 1})
+redis.call('XADD', ctx.streams[priority], '*', 'id', id, 'attempt', 1)
+redis.call('INCR', ctx.counter)
+emit(ctx.events, 'state', {state = 'QUEUED', attempt = 1})
 if has_idem == '1' then
   redis.call('SET', KEYS[1], idem_hash .. '|' .. id, 'EX', retention)
 end
-return {'created', unpack(redis.call('HGETALL', KEYS[2]))}
+return {'created', unpack(redis.call('HGETALL', ctx.req))}
 """
 )
 
-# KEYS: req, events, queued, stream_high, stream_normal, stream_low
+# KEYS: the eight shared keys.
 # ARGV: expected_state, expected_attempt, new_state, allowed_csv, result, error, retention, id
 _TRANSITION = (
     _COMMON
     + """
-local cur = redis.call('HMGET', KEYS[1], 'state', 'attempt')
+local ctx = ctx_from(KEYS, 1)
+local cur = redis.call('HMGET', ctx.req, 'state', 'attempt')
 if not cur[1] then return {'miss'} end
 if cur[1] ~= ARGV[1] or tonumber(cur[2]) ~= tonumber(ARGV[2]) then return {'fenced'} end
 local legal = false
@@ -148,9 +181,8 @@ for s in string.gmatch(ARGV[4], '[^,]+') do
   if s == ARGV[3] then legal = true end
 end
 if not legal then return {'illegal'} end
-local streams = {high = KEYS[4], normal = KEYS[5], low = KEYS[6]}
-apply(KEYS[1], KEYS[2], KEYS[3], streams, ARGV[8], ARGV[3], ARGV[5], ARGV[6], tonumber(ARGV[7]))
-return {'ok', unpack(redis.call('HGETALL', KEYS[1]))}
+apply(ctx, ARGV[8], ARGV[3], ARGV[5], ARGV[6], tonumber(ARGV[7]))
+return {'ok', unpack(redis.call('HGETALL', ctx.req))}
 """
 )
 
@@ -168,16 +200,76 @@ return 1
 """
 )
 
-# KEYS: req, events, queued, stream_high, stream_normal, stream_low    ARGV: retention, id
+# KEYS: the eight shared keys.    ARGV: retention, id
 _CANCEL = (
     _COMMON
     + """
-local cur = redis.call('HMGET', KEYS[1], 'state')
+local ctx = ctx_from(KEYS, 1)
+local cur = redis.call('HMGET', ctx.req, 'state')
 if not cur[1] then return 'not_found' end
 if TERMINAL[cur[1]] then return 'terminal' end
-local streams = {high = KEYS[4], normal = KEYS[5], low = KEYS[6]}
-apply(KEYS[1], KEYS[2], KEYS[3], streams, ARGV[2], 'CANCELLED', '', '', tonumber(ARGV[1]))
+apply(ctx, ARGV[2], 'CANCELLED', '', '', tonumber(ARGV[1]))
 return 'cancelled'
+"""
+)
+
+# KEYS: the eight shared keys.    ARGV: attempt, error, delay, dead_letter, retention, id
+_FAIL = (
+    _COMMON
+    + """
+local ctx = ctx_from(KEYS, 1)
+local cur = redis.call('HMGET', ctx.req, 'state', 'attempt')
+if cur[1] ~= 'RUNNING' or tonumber(cur[2]) ~= tonumber(ARGV[1]) then return 'fenced' end
+return fail(ctx, ARGV[6], ARGV[2], tonumber(ARGV[3]), ARGV[4], tonumber(ARGV[5]))
+"""
+)
+
+# KEYS: retry, counter, stream_high, stream_normal, stream_low    ARGV: limit, prefix, retention
+# Each due request gets its own key set, derived from the prefix.
+_PROMOTE = (
+    _COMMON
+    + """
+local limit, prefix, retention = tonumber(ARGV[1]), ARGV[2], tonumber(ARGV[3])
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', tonumber(now()), 'LIMIT', 0, limit)
+local promoted = 0
+for _, id in ipairs(due) do
+  local ctx = {req = prefix .. ':req:' .. id, events = prefix .. ':events:' .. id,
+               counter = KEYS[2], retry = KEYS[1], dlq = '',
+               streams = {high = KEYS[3], normal = KEYS[4], low = KEYS[5]}}
+  if redis.call('HGET', ctx.req, 'state') == 'RETRY_WAIT' then
+    apply(ctx, id, 'QUEUED', '', '', retention)
+    promoted = promoted + 1
+  else
+    redis.call('ZREM', KEYS[1], id)  -- cancelled or expired while waiting
+  end
+end
+return promoted
+"""
+)
+
+# KEYS: the eight shared keys.
+# ARGV: lane, entry_id, group, claim_attempt, error, delay, dead_letter, retention, id
+_RECOVER = (
+    _COMMON
+    + """
+local ctx = ctx_from(KEYS, 1)
+local lane, entry_id, group = ARGV[1], ARGV[2], ARGV[3]
+local stream = ctx.streams[lane]
+-- Whoever acknowledges the entry owns the recovery. A second scheduler replica gets 0 here.
+if redis.call('XACK', stream, group, entry_id) == 0 then return 'already_handled' end
+redis.call('XDEL', stream, entry_id)
+
+local cur = redis.call('HMGET', ctx.req, 'state', 'attempt')
+if not cur[1] or tonumber(cur[2]) ~= tonumber(ARGV[4]) then return 'dropped' end
+if cur[1] == 'QUEUED' then
+  -- The worker died after claiming but before starting. Same attempt, fresh queue entry.
+  redis.call('XADD', stream, '*', 'id', ARGV[9], 'attempt', ARGV[4])
+  return 'requeued'
+end
+if cur[1] == 'RUNNING' then
+  return fail(ctx, ARGV[9], ARGV[5], tonumber(ARGV[6]), ARGV[7], tonumber(ARGV[8]))
+end
+return 'dropped'
 """
 )
 
@@ -209,6 +301,7 @@ def _record(flat: list[str]) -> RequestRecord:
         token_count=int(f.get("token_count", 0)),
         result=Result.model_validate_json(f["result"]) if f.get("result") else None,
         error=f.get("error") or None,
+        last_error=f.get("last_error") or None,
     )
 
 
@@ -236,6 +329,9 @@ class RedisRequestStore:
         self._transition = self._r.register_script(_TRANSITION)
         self._append = self._r.register_script(_APPEND_TOKEN)
         self._cancel = self._r.register_script(_CANCEL)
+        self._fail = self._r.register_script(_FAIL)
+        self._promote = self._r.register_script(_PROMOTE)
+        self._recover = self._r.register_script(_RECOVER)
 
     @property
     def client(self) -> "aioredis.Redis":
@@ -260,8 +356,27 @@ class RedisRequestStore:
     def _counter(self) -> str:
         return f"{self._p}:queued"
 
+    @property
+    def _retry_key(self) -> str:
+        return f"{self._p}:retry:due"
+
+    @property
+    def _dlq_key(self) -> str:
+        return f"{self._p}:dlq"
+
     def _stream_keys(self) -> list[str]:
         return [self._stream(p) for p in ORDER]
+
+    def _keys(self, rid: str) -> list[str]:
+        """The eight keys every script receives, in the order the scripts expect."""
+        return [
+            self._req(rid),
+            self._events(rid),
+            self._counter,
+            self._retry_key,
+            self._dlq_key,
+            *self._stream_keys(),
+        ]
 
     async def _ensure_groups(self) -> None:
         if self._ready:
@@ -288,13 +403,7 @@ class RedisRequestStore:
         with _translate_errors():
             await self._ensure_groups()
             out = await self._create(
-                keys=[
-                    f"{self._p}:idem:{idempotency_key or '-'}",
-                    self._req(rid),
-                    self._events(rid),
-                    self._counter,
-                    *self._stream_keys(),
-                ],
+                keys=[f"{self._p}:idem:{idempotency_key or '-'}", *self._keys(rid)],
                 args=[
                     "1" if idempotency_key is not None else "0",
                     payload_hash,
@@ -333,12 +442,7 @@ class RedisRequestStore:
         allowed = ",".join(s.value for s in ALLOWED_TRANSITIONS[expected_state])
         with _translate_errors():
             out = await self._transition(
-                keys=[
-                    self._req(request_id),
-                    self._events(request_id),
-                    self._counter,
-                    *self._stream_keys(),
-                ],
+                keys=self._keys(request_id),
                 args=[
                     expected_state.value,
                     expected_attempt,
@@ -366,12 +470,7 @@ class RedisRequestStore:
     async def cancel(self, request_id: str) -> CancelOutcome:
         with _translate_errors():
             out = await self._cancel(
-                keys=[
-                    self._req(request_id),
-                    self._events(request_id),
-                    self._counter,
-                    *self._stream_keys(),
-                ],
+                keys=self._keys(request_id),
                 args=[self._retention, request_id],
             )
         return {
@@ -429,7 +528,11 @@ class RedisRequestStore:
         for stream, entries in res or []:
             for entry_id, fields in entries:
                 lane = stream.rsplit(":", 1)[1]
-                return Claim(request_id=fields["id"], token=f"{lane}|{entry_id}")
+                return Claim(
+                    request_id=fields["id"],
+                    attempt=int(fields.get("attempt", 1)),
+                    token=f"{lane}|{entry_id}",
+                )
         return None
 
     async def ack(self, claim: Claim) -> None:
@@ -442,6 +545,99 @@ class RedisRequestStore:
                 pipe.xack(stream, GROUP, entry_id)
                 pipe.xdel(stream, entry_id)
                 await pipe.execute()
+
+    async def fail_attempt(
+        self, request_id: str, attempt: int, error: str, decision: RetryDecision
+    ) -> FailOutcome:
+        with _translate_errors():
+            out = await self._fail(
+                keys=self._keys(request_id),
+                args=[
+                    attempt,
+                    error,
+                    -1 if decision.delay is None else decision.delay,
+                    "1" if decision.dead_letter else "0",
+                    self._retention,
+                    request_id,
+                ],
+            )
+        return FailOutcome(out)
+
+    async def promote_due(self, limit: int = 100) -> int:
+        with _translate_errors():
+            return int(
+                await self._promote(
+                    keys=[self._retry_key, self._counter, *self._stream_keys()],
+                    args=[limit, self._p, self._retention],
+                )
+            )
+
+    async def pending_claims(self, min_idle_seconds: float, limit: int = 100) -> list[Orphan]:
+        found: list[Orphan] = []
+        with _translate_errors():
+            await self._ensure_groups()
+            for priority in ORDER:
+                stream = self._stream(priority)
+                rows = cast(
+                    Any,
+                    await self._r.xpending_range(
+                        stream,
+                        GROUP,
+                        min="-",
+                        max="+",
+                        count=limit,
+                        idle=int(min_idle_seconds * 1000),
+                    ),
+                )
+                for row in rows:
+                    entry_id = row["message_id"]
+                    entries = cast(Any, await self._r.xrange(stream, entry_id, entry_id))
+                    if not entries:
+                        # Deleted from the stream but still pending: nothing to recover.
+                        await self._r.xack(stream, GROUP, entry_id)
+                        continue
+                    fields = entries[0][1]
+                    found.append(
+                        Orphan(
+                            claim=Claim(
+                                request_id=fields["id"],
+                                attempt=int(fields.get("attempt", 1)),
+                                token=f"{priority.value}|{entry_id}",
+                            ),
+                            owner=row["consumer"],
+                            idle_seconds=row["time_since_delivered"] / 1000,
+                        )
+                    )
+        return sorted(found, key=lambda o: -o.idle_seconds)[:limit]
+
+    async def recover(self, orphan: Orphan, error: str, decision: RetryDecision) -> RecoverOutcome:
+        lane, entry_id = orphan.claim.token.split("|", 1)
+        rid = orphan.claim.request_id
+        with _translate_errors():
+            out = await self._recover(
+                keys=self._keys(rid),
+                args=[
+                    lane,
+                    entry_id,
+                    GROUP,
+                    orphan.claim.attempt,
+                    error,
+                    -1 if decision.delay is None else decision.delay,
+                    "1" if decision.dead_letter else "0",
+                    self._retention,
+                    rid,
+                ],
+            )
+        return RecoverOutcome(out)
+
+    async def dead_letters(self, limit: int = 100) -> list[DeadLetter]:
+        with _translate_errors():
+            rows = cast(Any, await self._r.xrevrange(self._dlq_key, count=limit))
+        return [DeadLetter(f["id"], int(f["attempt"]), f["error"]) for _, f in rows]
+
+    async def retry_depth(self) -> int:
+        with _translate_errors():
+            return int(await self._r.zcard(self._retry_key))
 
     async def queue_depth(self) -> int:
         with _translate_errors():

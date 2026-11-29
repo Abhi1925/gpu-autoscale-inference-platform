@@ -43,6 +43,8 @@ class SimulatedConfig:
     slow_factor: float = 1.0  # multiplies token delay, simulating a degraded worker
     error_after_tokens: int | None = None  # raise once this many tokens were produced
     error_probability: float = 0.0  # per request, fail at a random token
+    error_retryable: bool = True  # whether injected errors may be retried
+    fail_first_attempts: int = 0  # fail the first N attempts of every request, then succeed
     hang_after_tokens: int | None = None  # stop producing, never finish
     unhealthy: bool = False  # healthy() returns False
 
@@ -106,10 +108,14 @@ class SimulatedBackend:
             fail_at = cfg.error_after_tokens
             if fail_at is None and self._rng.random() < cfg.error_probability:
                 fail_at = self._rng.randrange(req.max_tokens)
+            if fail_at is None and req.attempt <= cfg.fail_first_attempts:
+                fail_at = min(1, req.max_tokens - 1)
 
             for i in range(req.max_tokens):
                 if fail_at is not None and i >= fail_at:
-                    raise SimulatedBackendError(f"injected failure after {i} tokens")
+                    raise SimulatedBackendError(
+                        f"injected failure after {i} tokens", retryable=cfg.error_retryable
+                    )
                 if cfg.hang_after_tokens is not None and i >= cfg.hang_after_tokens:
                     await asyncio.Event().wait()  # until cancelled
                 delay = cfg.decode_delay(self._active)

@@ -20,6 +20,7 @@ from ulid import ULID
 from inference_platform.backends.base import BackendError, GenerateRequest, InferenceBackend
 from inference_platform.models import Result, State
 from inference_platform.registry import WorkerInfo, WorkerRegistry, WorkerStatus
+from inference_platform.retry import RetryPolicy
 from inference_platform.store import Claim, RequestStore
 
 logger = logging.getLogger(__name__)
@@ -51,11 +52,13 @@ class Worker:
         backend: InferenceBackend,
         registry: WorkerRegistry,
         config: WorkerConfig | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> None:
         self.store = store
         self.backend = backend
         self.registry = registry
         self.config = config or WorkerConfig()
+        self.retry_policy = retry_policy or RetryPolicy()
         self._slots = asyncio.Semaphore(backend.max_concurrency)
         self._tasks: set[asyncio.Task[None]] = set()
         self._status = WorkerStatus.STARTING
@@ -138,7 +141,7 @@ class Worker:
         # we do NOT ack, so the entry stays pending and is redelivered (at-least-once).
         ack = False
         try:
-            await self._execute(claim.request_id)
+            await self._execute(claim)
             ack = True
         except asyncio.CancelledError:
             # Shutdown past the grace period: _execute already failed the request cleanly.
@@ -162,11 +165,10 @@ class Worker:
 
     # --- executing -------------------------------------------------------------------------
 
-    async def _execute(self, request_id: str) -> None:
-        record = await self.store.get(request_id)
-        if record is None:
-            return
-        attempt = record.attempt
+    async def _execute(self, claim: Claim) -> None:
+        request_id, attempt = claim.request_id, claim.attempt
+        # The claim carries the attempt it was queued for. If the request has moved on, the
+        # fenced transition below rejects us and we drop the entry.
         running = await self.store.transition(
             request_id,
             expected_state=State.QUEUED,
@@ -203,10 +205,11 @@ class Worker:
                 ),
             )
         except BackendError as exc:
-            await self._fail(request_id, attempt, str(exc))
+            await self._fail(request_id, attempt, str(exc), retryable=exc.retryable)
         except asyncio.CancelledError:
             if self._draining:
-                await self._fail(request_id, attempt, SHUTDOWN_ERROR)
+                # Not the request's fault: hand it back for an immediate retry elsewhere.
+                await self._fail(request_id, attempt, SHUTDOWN_ERROR, immediate=True)
             raise
         except Exception:
             logger.exception("request %s: backend crashed", request_id)
@@ -215,15 +218,20 @@ class Worker:
             # Releases backend resources (GPU memory, KV cache) however we got here.
             await generation.aclose()
 
-    async def _fail(self, request_id: str, attempt: int, message: str) -> None:
-        # Phase 3 fails the attempt for good. Phase 4 turns this one call into RETRY_WAIT.
-        await self.store.transition(
-            request_id,
-            expected_state=State.RUNNING,
-            expected_attempt=attempt,
-            new_state=State.FAILED,
-            error=message,
-        )
+    async def _fail(
+        self,
+        request_id: str,
+        attempt: int,
+        message: str,
+        *,
+        retryable: bool = True,
+        immediate: bool = False,
+    ) -> None:
+        """Report a failed attempt. The policy decides: retry with backoff, fail, or dead-letter.
+        The store applies the decision atomically and fenced, so a worker whose attempt was
+        already superseded changes nothing."""
+        decision = self.retry_policy.decide(attempt, retryable=retryable, immediate=immediate)
+        await self.store.fail_attempt(request_id, attempt, message, decision)
 
     # --- liveness --------------------------------------------------------------------------
 

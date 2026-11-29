@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from inference_platform.retry import RetryPolicy
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="IP_")
@@ -21,6 +23,23 @@ class Settings(BaseSettings):
     redis_prefix: str = "ip"
     # How long finished requests, their events and idempotency keys are kept.
     retention_seconds: int = 3600
+
+    # Retry policy. Workers and the scheduler must agree, so both read it from here.
+    retry_max_attempts: int = 3
+    retry_base_delay: float = 1.0
+    retry_max_delay: float = 60.0
+
+    # Scheduler (control plane)
+    scheduler_interval: float = 1.0
+    # A dead owner's entry must also have been idle this long before it is recovered.
+    recovery_min_idle_seconds: float = 5.0
+
+    def retry_policy(self) -> RetryPolicy:
+        return RetryPolicy(
+            max_attempts=self.retry_max_attempts,
+            base_delay=self.retry_base_delay,
+            max_delay=self.retry_max_delay,
+        )
 
 
 class WorkerSettings(BaseSettings):

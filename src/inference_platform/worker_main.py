@@ -28,7 +28,13 @@ async def run() -> None:
             time_scale=ws.time_scale,
         )
     )
-    worker = Worker(store, backend, registry, WorkerConfig(shutdown_grace=ws.shutdown_grace))
+    worker = Worker(
+        store,
+        backend,
+        registry,
+        WorkerConfig(shutdown_grace=ws.shutdown_grace),
+        settings.retry_policy(),
+    )
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

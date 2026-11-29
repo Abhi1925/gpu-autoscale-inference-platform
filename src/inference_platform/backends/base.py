@@ -26,7 +26,15 @@ class Token:
 
 class BackendError(Exception):
     """A failure the backend wants reported. The message is shown to API clients, so it must
-    never contain prompts, credentials or internal hostnames."""
+    never contain prompts, credentials or internal hostnames.
+
+    `retryable=False` marks an error no retry can fix (for example, the backend rejected the
+    request itself). The request then fails immediately instead of burning its attempts.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class InferenceBackend(Protocol):

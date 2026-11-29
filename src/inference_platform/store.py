@@ -6,7 +6,9 @@ implementation (Phase 4) must pass the same contract tests.
 
 import asyncio
 import contextlib
+import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
@@ -25,14 +27,53 @@ from inference_platform.models import (
     utcnow,
 )
 from inference_platform.priority import PriorityPicker
+from inference_platform.retry import RetryDecision
 
 
 @dataclass(frozen=True)
 class Claim:
-    """A request handed to a worker. `token` identifies the queue entry so it can be acked."""
+    """A request handed to a worker.
+
+    `attempt` is the attempt this queue entry was created for. A worker starts the request only
+    if the stored attempt still matches, and the reclaimer uses it the same way, so a stale entry
+    can never act on a newer attempt. `token` identifies the entry so it can be acked.
+    """
 
     request_id: str
+    attempt: int = 1
     token: str = ""
+
+
+@dataclass(frozen=True)
+class Orphan:
+    """A delivered-but-unacknowledged entry: its worker may have died."""
+
+    claim: Claim
+    owner: str  # the worker the entry was delivered to
+    idle_seconds: float
+
+
+@dataclass(frozen=True)
+class DeadLetter:
+    request_id: str
+    attempt: int
+    error: str
+
+
+class FailOutcome(StrEnum):
+    RETRY_SCHEDULED = "retry_scheduled"
+    FAILED = "failed"  # not retried and not dead-lettered (a non-retryable error)
+    DEAD_LETTERED = "dead_lettered"  # attempts ran out
+    FENCED = "fenced"  # someone else owns the request now: the caller drops its work
+
+
+class RecoverOutcome(StrEnum):
+    RETRY_SCHEDULED = "retry_scheduled"
+    FAILED = "failed"
+    DEAD_LETTERED = "dead_lettered"
+    REQUEUED = "requeued"  # the worker died before starting it: back on the queue, same attempt
+    DROPPED = "dropped"  # stale entry (finished, cancelled, or a newer attempt): just discarded
+    ALREADY_HANDLED = "already_handled"  # another scheduler replica got there first
 
 
 class StoreUnavailable(Exception):
@@ -99,6 +140,37 @@ class RequestStore(Protocol):
         """Events with id > `after`. Waits up to `wait_seconds` if there are none yet."""
         ...
 
+    async def fail_attempt(
+        self, request_id: str, attempt: int, error: str, decision: RetryDecision
+    ) -> FailOutcome:
+        """Fenced on (RUNNING, attempt). Applies the retry policy's decision atomically:
+
+        * `decision.delay` set: RUNNING -> RETRY_WAIT, due after that many seconds.
+        * `decision.dead_letter`: RUNNING -> FAILED and the request is appended to the DLQ.
+        * otherwise: RUNNING -> FAILED.
+        """
+        ...
+
+    async def promote_due(self, limit: int = 100) -> int:
+        """Move requests whose backoff has elapsed from RETRY_WAIT back to QUEUED as the next
+        attempt. Returns how many. Safe to call from several scheduler replicas at once."""
+        ...
+
+    async def pending_claims(self, min_idle_seconds: float, limit: int = 100) -> list[Orphan]:
+        """Delivered entries nobody has acknowledged for at least `min_idle_seconds`."""
+        ...
+
+    async def recover(self, orphan: Orphan, error: str, decision: RetryDecision) -> RecoverOutcome:
+        """Take over an orphaned entry. Exactly one caller wins: the entry is acknowledged first,
+        and a caller that finds it already acknowledged returns ALREADY_HANDLED."""
+        ...
+
+    async def dead_letters(self, limit: int = 100) -> list[DeadLetter]: ...
+
+    async def retry_depth(self) -> int:
+        """Requests currently waiting out a backoff."""
+        ...
+
     async def claim_next(self, worker_id: str) -> Claim:
         """Block until a request is available and hand it to this worker. Does not change the
         request's state: the caller makes the fenced QUEUED -> RUNNING transition itself.
@@ -126,7 +198,12 @@ class InMemoryRequestStore:
     """Single-process store. Every mutation runs under one condition lock, which stands in for
     the atomicity Redis gives us with Lua scripts (ADR-0003)."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self._clock = clock
+        self._retry_due: dict[str, float] = {}
+        self._pending: dict[str, tuple[Claim, str, float]] = {}  # token -> (claim, owner, at)
+        self._dlq: list[DeadLetter] = []
+        self._token_seq = 0
         self._records: dict[str, RequestRecord] = {}
         self._events: dict[str, list[Event]] = {}
         self._idempotency: dict[str, tuple[str, str]] = {}  # key -> (payload_hash, request_id)
@@ -239,11 +316,89 @@ class InMemoryRequestStore:
             while True:
                 for priority in self._picker.next_order():
                     if self._lanes[priority]:
-                        return Claim(self._lanes[priority].popleft())
+                        rid = self._lanes[priority].popleft()
+                        self._token_seq += 1
+                        claim = Claim(rid, self._records[rid].attempt, str(self._token_seq))
+                        self._pending[claim.token] = (claim, worker_id, self._clock())
+                        return claim
                 await self._cond.wait()
 
     async def ack(self, claim: Claim) -> None:
-        return None  # nothing to acknowledge: popping the entry was the claim
+        async with self._cond:
+            self._pending.pop(claim.token, None)
+
+    async def fail_attempt(
+        self, request_id: str, attempt: int, error: str, decision: RetryDecision
+    ) -> FailOutcome:
+        async with self._cond:
+            record = self._records.get(request_id)
+            if record is None or (record.state, record.attempt) != (State.RUNNING, attempt):
+                return FailOutcome.FENCED
+            outcome = self._fail(record, error, decision)
+            self._cond.notify_all()
+            return outcome
+
+    async def promote_due(self, limit: int = 100) -> int:
+        async with self._cond:
+            now = self._clock()
+            due = sorted((t, rid) for rid, t in self._retry_due.items() if t <= now)[:limit]
+            promoted = 0
+            for _, rid in due:
+                record = self._records[rid]
+                if record.state is State.RETRY_WAIT:
+                    self._apply(record, State.QUEUED, None, None)
+                    promoted += 1
+                else:
+                    self._retry_due.pop(rid, None)
+            if promoted:
+                self._cond.notify_all()
+            return promoted
+
+    async def pending_claims(self, min_idle_seconds: float, limit: int = 100) -> list[Orphan]:
+        async with self._cond:
+            now = self._clock()
+            found = [
+                Orphan(claim, owner, now - at)
+                for claim, owner, at in self._pending.values()
+                if now - at >= min_idle_seconds
+            ]
+            return sorted(found, key=lambda o: -o.idle_seconds)[:limit]
+
+    async def recover(self, orphan: Orphan, error: str, decision: RetryDecision) -> RecoverOutcome:
+        async with self._cond:
+            if self._pending.pop(orphan.claim.token, None) is None:
+                return RecoverOutcome.ALREADY_HANDLED
+            record = self._records.get(orphan.claim.request_id)
+            if record is None or record.attempt != orphan.claim.attempt:
+                return RecoverOutcome.DROPPED
+            if record.state is State.QUEUED:
+                self._lanes[record.request.priority].append(record.id)
+                self._cond.notify_all()
+                return RecoverOutcome.REQUEUED
+            if record.state is State.RUNNING:
+                outcome = RecoverOutcome(self._fail(record, error, decision).value)
+                self._cond.notify_all()
+                return outcome
+            return RecoverOutcome.DROPPED
+
+    async def dead_letters(self, limit: int = 100) -> list[DeadLetter]:
+        return list(reversed(self._dlq))[:limit]
+
+    async def retry_depth(self) -> int:
+        return sum(1 for r in self._records.values() if r.state is State.RETRY_WAIT)
+
+    def _fail(self, record: RequestRecord, error: str, decision: RetryDecision) -> FailOutcome:
+        """Apply a retry decision to a RUNNING request. The caller holds the lock and has fenced."""
+        if decision.delay is not None:
+            record.last_error = error
+            self._apply(record, State.RETRY_WAIT, None, None)
+            self._retry_due[record.id] = self._clock() + decision.delay
+            return FailOutcome.RETRY_SCHEDULED
+        self._apply(record, State.FAILED, None, error)
+        if decision.dead_letter:
+            self._dlq.append(DeadLetter(record.id, record.attempt, error))
+            return FailOutcome.DEAD_LETTERED
+        return FailOutcome.FAILED
 
     def _depth(self) -> int:
         return sum(1 for r in self._records.values() if r.state is State.QUEUED)
@@ -266,6 +421,8 @@ class InMemoryRequestStore:
         elif previous is State.RETRY_WAIT and new_state is State.QUEUED:
             record.attempt += 1
             self._lanes[record.request.priority].append(record.id)
+        if previous is State.RETRY_WAIT:
+            self._retry_due.pop(record.id, None)
         if new_state in TERMINAL_STATES:
             record.finished_at = now
             record.result = result

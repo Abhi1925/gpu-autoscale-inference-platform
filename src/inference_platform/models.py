@@ -69,6 +69,8 @@ class RequestRecord(BaseModel):
     token_count: int = 0
     result: Result | None = None
     error: str | None = None
+    # Why the previous attempt failed. Set while a retry is pending, kept for debugging.
+    last_error: str | None = None
 
 
 class Timings(BaseModel):
@@ -93,6 +95,7 @@ class RequestView(BaseModel):
     created_at: datetime
     result: Result | None = None
     error: str | None = None
+    last_error: str | None = None
     timings: Timings
 
     @classmethod
@@ -105,6 +108,7 @@ class RequestView(BaseModel):
             created_at=r.created_at,
             result=r.result,
             error=r.error,
+            last_error=r.last_error,
             timings=Timings(
                 queued_ms=_ms(r.created_at, r.started_at),
                 ttft_ms=_ms(r.started_at, r.first_token_at),

@@ -67,6 +67,7 @@ def create_app(
                 store,
                 SimulatedBackend(dataclasses.replace(backend_config or SimulatedConfig())),
                 registry,
+                retry_policy=settings.retry_policy(),
             )
             for _ in range(worker_count)
         ]

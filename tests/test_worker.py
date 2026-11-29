@@ -11,6 +11,7 @@ from inference_platform.backends import (
 )
 from inference_platform.models import CompletionRequest, Result, State
 from inference_platform.registry import InMemoryWorkerRegistry, WorkerStatus
+from inference_platform.retry import RetryPolicy
 from inference_platform.store import InMemoryRequestStore
 from inference_platform.worker import (
     GENERIC_ERROR,
@@ -47,8 +48,8 @@ async def state_is(store: InMemoryRequestStore, rid: str, state: State):
     return check
 
 
-async def make_worker(store, backend, registry, **cfg) -> Worker:
-    w = Worker(store, backend, registry, WorkerConfig(**cfg))
+async def make_worker(store, backend, registry, policy=None, **cfg) -> Worker:
+    w = Worker(store, backend, registry, WorkerConfig(**cfg), policy)
     await w.start()
     return w
 
@@ -147,16 +148,27 @@ async def test_cancelled_while_queued_is_never_run(store, registry):
     await w.stop()
 
 
-async def test_backend_error_fails_the_request_with_its_message(store, registry):
-    w = await make_worker(store, sim(error_after_tokens=2), registry)
+async def test_non_retryable_backend_error_fails_at_once_with_its_message(store, registry):
+    w = await make_worker(store, sim(error_after_tokens=2, error_retryable=False), registry)
     rid = await submit(store)
     await until(await state_is(store, rid, State.FAILED))
     r = await store.get(rid)
-    assert "injected failure" in (r.error or "") and r.result is None
+    assert "injected failure" in (r.error or "") and r.result is None and r.attempt == 1
+    assert await store.dead_letters() == []  # an explained failure is not a mystery
     # and the worker keeps serving
     w.backend.config.error_after_tokens = None  # type: ignore[attr-defined]
     ok = await submit(store)
     await until(await state_is(store, ok, State.SUCCEEDED))
+    await w.stop()
+
+
+async def test_retryable_backend_error_schedules_a_retry_instead_of_failing(store, registry):
+    w = await make_worker(store, sim(error_after_tokens=2), registry)
+    rid = await submit(store)
+    await until(await state_is(store, rid, State.RETRY_WAIT))
+    r = await store.get(rid)
+    assert r.attempt == 1 and r.error is None and "injected failure" in (r.last_error or "")
+    assert await store.retry_depth() == 1
     await w.stop()
 
 
@@ -175,11 +187,22 @@ class CrashingBackend:
 
 
 async def test_unexpected_backend_exception_does_not_leak_to_clients(store, registry):
-    w = await make_worker(store, CrashingBackend(), registry)
+    w = await make_worker(store, CrashingBackend(), registry, policy=RetryPolicy(max_attempts=1))
     rid = await submit(store)
     await until(await state_is(store, rid, State.FAILED))
     r = await store.get(rid)
     assert r.error == GENERIC_ERROR and "hunter2" not in (r.error or "")
+    [dead] = await store.dead_letters()  # out of attempts: kept for inspection
+    assert dead.request_id == rid and "hunter2" not in dead.error
+    await w.stop()
+
+
+async def test_retry_wait_error_is_also_generic(store, registry):
+    w = await make_worker(store, CrashingBackend(), registry)
+    rid = await submit(store)
+    await until(await state_is(store, rid, State.RETRY_WAIT))
+    r = await store.get(rid)
+    assert r.last_error == GENERIC_ERROR and "hunter2" not in (r.last_error or "")
     await w.stop()
 
 
@@ -239,15 +262,20 @@ async def test_stop_does_not_pull_new_work(store, registry):
     assert (await store.get(late)).state is State.QUEUED  # left for another worker
 
 
-async def test_stop_after_grace_fails_unfinished_requests_promptly(store, registry):
+async def test_stop_after_grace_hands_unfinished_work_back_for_immediate_retry(store, registry):
+    """The request did nothing wrong, so it is retried with no backoff and without being
+    dead-lettered, however many workers shut down under it."""
     backend = sim(max_concurrency=1, decode_ms=100, time_scale=1)
-    w = await make_worker(store, backend, registry)
+    w = await make_worker(store, backend, registry, policy=RetryPolicy(max_attempts=1))
     rid = await submit(store, CompletionRequest(model="sim-small", prompt="x", max_tokens=500))
     await until(lambda: _running_with_tokens(store, rid))
     await w.stop(grace=0.05)
     r = await store.get(rid)
-    assert r.state is State.FAILED and r.error == SHUTDOWN_ERROR
+    assert r.state is State.RETRY_WAIT and r.last_error == SHUTDOWN_ERROR
+    assert await store.dead_letters() == []  # even with max_attempts=1
     assert backend.active == 0
+    assert await store.promote_due() == 1  # due immediately: no backoff
+    assert (await store.get(rid)).state is State.QUEUED
 
 
 async def test_stop_is_idempotent(store, registry):

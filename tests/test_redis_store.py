@@ -232,3 +232,26 @@ async def test_only_one_client_wins_a_concurrent_cancel_vs_start(rs):
 
 
 _ = aioredis
+
+
+async def test_promote_skips_and_clears_retry_entries_whose_request_is_gone(rs):
+    """The request hash expired (or Redis lost a write) while its retry entry survived. Promoting
+    it must neither crash the whole batch nor resurrect a ghost, and the dangling entry must be
+    removed so it is not retried forever."""
+    from inference_platform.retry import RetryDecision
+
+    ghost = await add(rs)
+    healthy = await add(rs)
+    for rid in (ghost, healthy):
+        await rs.claim_next("w")
+        await rs.transition(
+            rid, expected_state=State.QUEUED, expected_attempt=1, new_state=State.RUNNING
+        )
+        await rs.fail_attempt(rid, 1, "boom", RetryDecision(delay=0.0))
+    await rs.client.delete(f"test:req:{ghost}")  # the request vanished
+    assert await rs.retry_depth() == 2
+
+    assert await rs.promote_due() == 1  # only the real one
+    assert (await rs.get(healthy)).state is State.QUEUED
+    assert await rs.get(ghost) is None
+    assert await rs.retry_depth() == 0
