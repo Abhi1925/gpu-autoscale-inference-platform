@@ -2,6 +2,7 @@
 crash-recovery path with real workers. Runs against both stores."""
 
 import asyncio
+import random
 
 from inference_platform.backends import (
     GenerateRequest,
@@ -14,6 +15,14 @@ from inference_platform.registry import InMemoryWorkerRegistry, WorkerInfo, Work
 from inference_platform.retry import WORKER_LOST_ERROR, RetryPolicy
 from inference_platform.scheduler import Scheduler, SchedulerConfig
 from inference_platform.worker import Worker, WorkerConfig
+
+
+class _AlwaysMax(random.Random):
+    """uniform(a, b) always returns b, so the backoff is exactly its ceiling."""
+
+    def uniform(self, a: float, b: float) -> float:
+        return b
+
 
 BODY = CompletionRequest(model="sim-small", prompt="hi", max_tokens=6)
 FAST = RetryPolicy(max_attempts=3, base_delay=0.01, max_delay=0.05)
@@ -219,7 +228,11 @@ async def test_several_scheduler_replicas_recover_each_request_exactly_once(stor
         )
         ids.append(rid)
     await asyncio.sleep(0.06)
-    replicas = [scheduler(store, registry) for _ in range(5)]
+    # A long, fixed backoff: a recovered request must stay in RETRY_WAIT for the whole test.
+    # With a short jittered backoff a later replica could legitimately promote it to attempt 2,
+    # which would make this test about timing instead of exactly-once recovery.
+    parked = RetryPolicy(max_attempts=3, base_delay=3600, max_delay=3600, rng=_AlwaysMax())
+    replicas = [scheduler(store, registry, parked) for _ in range(5)]
     await asyncio.gather(*(r.tick() for r in replicas))
     for rid in ids:
         r = await store.get(rid)
